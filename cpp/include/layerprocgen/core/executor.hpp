@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <stop_token>
@@ -40,7 +41,8 @@ public:
     virtual void requestStop() noexcept = 0;
     /// Closes submissions and blocks until all worker callbacks have returned. When called from
     /// one of this executor's callbacks, it closes immediately and that callback is joined by a
-    /// later external shutdown or by destruction.
+    /// later external shutdown. If the callback releases the last owner, destruction transfers
+    /// joining to a background reaper while shared worker state remains alive.
     virtual void shutdown(ExecutorShutdownPolicy policy) noexcept = 0;
 
 protected:
@@ -69,7 +71,8 @@ private:
     bool accepting_{true};
 };
 
-/// Fixed-size FIFO executor owning all of its std::jthread workers.
+/// Fixed-size FIFO executor. Worker-loop state is shared independently of this facade so the
+/// facade may safely be destroyed by one of its own callbacks.
 class ManagedExecutor final : public IExecutor {
 public:
     explicit ManagedExecutor(std::size_t workerCount, ExceptionSink exceptionSink = {});
@@ -79,23 +82,23 @@ public:
     void requestStop() noexcept override;
     void shutdown(ExecutorShutdownPolicy policy) noexcept override;
 
-    [[nodiscard]] std::size_t workerCount() const noexcept { return workers_.size(); }
+    [[nodiscard]] std::size_t workerCount() const noexcept { return workerCount_; }
     [[nodiscard]] std::size_t pending() const;
 
 private:
-    void workerLoop(std::stop_token token) noexcept;
-    void reportException(std::exception_ptr error) noexcept;
-    void close(ExecutorShutdownPolicy policy) noexcept;
+    struct Control;
 
-    ExceptionSink exceptionSink_;
-    mutable std::mutex mutex_;
-    std::condition_variable_any workCondition_;
-    std::queue<Task> tasks_;
-    bool accepting_{true};
-    bool cancelPending_{};
-    std::vector<std::jthread> workers_;
+    static void workerLoop(std::shared_ptr<Control> control) noexcept;
+    static void reportException(const std::shared_ptr<Control>& control,
+                                std::exception_ptr error) noexcept;
+    static void close(const std::shared_ptr<Control>& control,
+                      ExecutorShutdownPolicy policy) noexcept;
+    void retireWorkersFromCallback() noexcept;
+
+    std::shared_ptr<Control> control_;
+    const std::size_t workerCount_;
+    std::vector<std::thread> workers_;
     std::mutex shutdownMutex_;
-    std::mutex sinkMutex_;
 };
 
 /// Wraps a callback so a pooled object's stale incarnation cannot be mutated.

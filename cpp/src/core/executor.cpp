@@ -7,6 +7,7 @@
 namespace runevision::layerprocgen {
 namespace {
 thread_local const InlineExecutor* currentInlineExecutor{};
+thread_local const void* currentManagedControl{};
 }
 
 InlineExecutor::InlineExecutor(ExceptionSink exceptionSink)
@@ -52,14 +53,17 @@ void InlineExecutor::requestStop() noexcept {
 }
 
 void InlineExecutor::shutdown(ExecutorShutdownPolicy policy) noexcept {
-    std::unique_lock lock(mutex_);
-    accepting_ = false;
+    {
+        std::scoped_lock lock(mutex_);
+        accepting_ = false;
+    }
     if (policy == ExecutorShutdownPolicy::cancelPending) {
         stopSource_.request_stop();
     }
     if (currentInlineExecutor == this) {
         return;
     }
+    std::unique_lock lock(mutex_);
     idleCondition_.wait(lock, [this] { return active_ == 0; });
 }
 
@@ -75,49 +79,76 @@ void InlineExecutor::reportException(std::exception_ptr error) noexcept {
     }
 }
 
+struct ManagedExecutor::Control {
+    explicit Control(ExceptionSink sink) : exceptionSink(std::move(sink)) {}
+
+    ExceptionSink exceptionSink;
+    std::stop_source stopSource;
+    mutable std::mutex mutex;
+    std::condition_variable_any workCondition;
+    std::queue<Task> tasks;
+    bool accepting{true};
+    bool cancelPending{};
+    std::mutex sinkMutex;
+};
+
 ManagedExecutor::ManagedExecutor(std::size_t workerCount, ExceptionSink exceptionSink)
-    : exceptionSink_(std::move(exceptionSink)) {
+    : control_(std::make_shared<Control>(std::move(exceptionSink))), workerCount_(workerCount) {
     if (workerCount == 0) {
         throw std::invalid_argument("ManagedExecutor requires at least one worker");
     }
     workers_.reserve(workerCount);
-    for (std::size_t index = 0; index < workerCount; ++index) {
-        workers_.emplace_back([this](std::stop_token token) { workerLoop(token); });
+    try {
+        for (std::size_t index = 0; index < workerCount; ++index) {
+            workers_.emplace_back([control = control_] { workerLoop(std::move(control)); });
+        }
+    } catch (...) {
+        close(control_, ExecutorShutdownPolicy::cancelPending);
+        for (auto& worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+        throw;
     }
 }
 
-ManagedExecutor::~ManagedExecutor() { shutdown(ExecutorShutdownPolicy::drain); }
+ManagedExecutor::~ManagedExecutor() {
+    if (currentManagedControl == control_.get()) {
+        close(control_, ExecutorShutdownPolicy::drain);
+        retireWorkersFromCallback();
+        return;
+    }
+    shutdown(ExecutorShutdownPolicy::drain);
+}
 
 bool ManagedExecutor::execute(Task task) {
     if (!task) {
         return false;
     }
     {
-        std::scoped_lock lock(mutex_);
-        if (!accepting_) {
+        std::scoped_lock lock(control_->mutex);
+        if (!control_->accepting) {
             return false;
         }
-        tasks_.push(std::move(task));
+        control_->tasks.push(std::move(task));
     }
-    workCondition_.notify_one();
+    control_->workCondition.notify_one();
     return true;
 }
 
 void ManagedExecutor::requestStop() noexcept {
-    close(ExecutorShutdownPolicy::cancelPending);
+    close(control_, ExecutorShutdownPolicy::cancelPending);
 }
 
 void ManagedExecutor::shutdown(ExecutorShutdownPolicy policy) noexcept {
-    const auto caller = std::this_thread::get_id();
-    for (const auto& worker : workers_) {
-        if (worker.get_id() == caller) {
-            close(policy);
-            return;
-        }
+    if (currentManagedControl == control_.get()) {
+        close(control_, policy);
+        return;
     }
 
     std::scoped_lock shutdownLock(shutdownMutex_);
-    close(policy);
+    close(control_, policy);
     for (auto& worker : workers_) {
         if (worker.joinable()) {
             worker.join();
@@ -126,62 +157,106 @@ void ManagedExecutor::shutdown(ExecutorShutdownPolicy policy) noexcept {
 }
 
 std::size_t ManagedExecutor::pending() const {
-    std::scoped_lock lock(mutex_);
-    return tasks_.size();
+    std::scoped_lock lock(control_->mutex);
+    return control_->tasks.size();
 }
 
-void ManagedExecutor::workerLoop(std::stop_token token) noexcept {
+void ManagedExecutor::workerLoop(std::shared_ptr<Control> control) noexcept {
+    const auto* previousControl = currentManagedControl;
+    currentManagedControl = control.get();
+    const auto token = control->stopSource.get_token();
     for (;;) {
         Task task;
         {
-            std::unique_lock lock(mutex_);
-            workCondition_.wait(lock, token, [this] { return !tasks_.empty() || !accepting_; });
-            if (cancelPending_ || (tasks_.empty() && !accepting_) || token.stop_requested()) {
-                return;
+            std::unique_lock lock(control->mutex);
+            control->workCondition.wait(lock, token, [&control] {
+                return !control->tasks.empty() || !control->accepting;
+            });
+            if (control->cancelPending ||
+                (control->tasks.empty() && !control->accepting) || token.stop_requested()) {
+                break;
             }
-            if (tasks_.empty()) {
+            if (control->tasks.empty()) {
                 continue;
             }
-            task = std::move(tasks_.front());
-            tasks_.pop();
+            task = std::move(control->tasks.front());
+            control->tasks.pop();
         }
 
         try {
             task(token);
         } catch (...) {
-            reportException(std::current_exception());
+            reportException(control, std::current_exception());
         }
     }
+    currentManagedControl = previousControl;
 }
 
-void ManagedExecutor::reportException(std::exception_ptr error) noexcept {
-    if (!exceptionSink_) {
+void ManagedExecutor::reportException(const std::shared_ptr<Control>& control,
+                                      std::exception_ptr error) noexcept {
+    if (!control->exceptionSink) {
         return;
     }
     try {
-        std::scoped_lock lock(sinkMutex_);
-        exceptionSink_(std::move(error));
+        std::scoped_lock lock(control->sinkMutex);
+        control->exceptionSink(std::move(error));
     } catch (...) {
         // Keep worker threads alive even if the injected reporter itself fails.
     }
 }
 
-void ManagedExecutor::close(ExecutorShutdownPolicy policy) noexcept {
+void ManagedExecutor::close(const std::shared_ptr<Control>& control,
+                            ExecutorShutdownPolicy policy) noexcept {
+    std::queue<Task> cancelledTasks;
     {
-        std::scoped_lock lock(mutex_);
-        accepting_ = false;
+        std::scoped_lock lock(control->mutex);
+        control->accepting = false;
         if (policy == ExecutorShutdownPolicy::cancelPending) {
-            cancelPending_ = true;
-            std::queue<Task> empty;
-            tasks_.swap(empty);
+            control->cancelPending = true;
+            control->tasks.swap(cancelledTasks);
         }
     }
     if (policy == ExecutorShutdownPolicy::cancelPending) {
+        control->stopSource.request_stop();
+    }
+    control->workCondition.notify_all();
+}
+
+void ManagedExecutor::retireWorkersFromCallback() noexcept {
+    std::shared_ptr<std::vector<std::thread>> workers;
+    try {
+        workers = std::make_shared<std::vector<std::thread>>();
+    } catch (...) {
         for (auto& worker : workers_) {
-            worker.request_stop();
+            if (worker.joinable()) {
+                worker.detach();
+            }
+        }
+        return;
+    }
+
+    {
+        std::scoped_lock shutdownLock(shutdownMutex_);
+        workers->swap(workers_);
+    }
+
+    try {
+        std::thread reaper([workers] {
+            for (auto& worker : *workers) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        });
+        reaper.detach();
+    } catch (...) {
+        // Resource exhaustion must not turn callback-initiated destruction into termination.
+        for (auto& worker : *workers) {
+            if (worker.joinable()) {
+                worker.detach();
+            }
         }
     }
-    workCondition_.notify_all();
 }
 
 }

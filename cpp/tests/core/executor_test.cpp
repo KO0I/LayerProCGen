@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <exception>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -190,6 +191,75 @@ TEST_CASE("executor: shutdown is safe when requested from a callback") {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     releaseCallbackPromise.set_value();
     REQUIRE(externalShutdown.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+}
+
+TEST_CASE("executor: inline cancellation stop callback may reenter the executor") {
+    InlineExecutor executor;
+    bool callbackRan{};
+    bool submissionAccepted{true};
+
+    REQUIRE(executor.execute([&](std::stop_token token) {
+        std::stop_callback callback(token, [&] {
+            callbackRan = true;
+            submissionAccepted = executor.execute([](std::stop_token) {});
+        });
+        executor.shutdown(ExecutorShutdownPolicy::cancelPending);
+    }));
+
+    REQUIRE(callbackRan);
+    REQUIRE_FALSE(submissionAccepted);
+}
+
+TEST_CASE("executor: cancelling queued task destroys captures outside the queue lock") {
+    ManagedExecutor executor(1);
+    std::promise<void> workerEnteredPromise;
+    auto workerEntered = workerEnteredPromise.get_future();
+    std::promise<void> releaseWorkerPromise;
+    auto releaseWorker = releaseWorkerPromise.get_future().share();
+    std::promise<void> captureDestroyedPromise;
+    auto captureDestroyed = captureDestroyedPromise.get_future();
+
+    struct ReentrantCapture {
+        ManagedExecutor* executor;
+        std::promise<void>* destroyed;
+        ~ReentrantCapture() {
+            (void)executor->pending();
+            destroyed->set_value();
+        }
+    };
+
+    REQUIRE(executor.execute([&](std::stop_token) {
+        workerEnteredPromise.set_value();
+        releaseWorker.wait();
+    }));
+    workerEntered.wait();
+    auto capture = std::make_shared<ReentrantCapture>();
+    capture->executor = &executor;
+    capture->destroyed = &captureDestroyedPromise;
+    REQUIRE(executor.execute([capture](std::stop_token) {}));
+    capture.reset();
+
+    auto stop = std::async(std::launch::async, [&] { executor.requestStop(); });
+    REQUIRE(stop.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    REQUIRE(captureDestroyed.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    releaseWorkerPromise.set_value();
+    executor.shutdown(ExecutorShutdownPolicy::cancelPending);
+}
+
+TEST_CASE("executor: last owner may be released from its managed callback") {
+    auto executor = std::make_shared<ManagedExecutor>(2);
+    std::weak_ptr<ManagedExecutor> weakExecutor = executor;
+    std::promise<void> releasedPromise;
+    auto released = releasedPromise.get_future();
+
+    REQUIRE(executor->execute([owner = executor, &releasedPromise](std::stop_token) mutable {
+        owner.reset();
+        releasedPromise.set_value();
+    }));
+    executor.reset();
+
+    REQUIRE(released.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    REQUIRE(weakExecutor.expired());
 }
 
 TEST_CASE("executor: incarnation reset cannot race a guarded callback") {
