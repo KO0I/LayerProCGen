@@ -10,7 +10,9 @@ include(CompilerWarnings)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-add_library(layerprocgen STATIC src/version.cpp)
+add_library(layerprocgen STATIC
+    src/save_state.cpp
+    src/version.cpp)
 add_library(LayerProCGen::layerprocgen ALIAS layerprocgen)
 set_target_properties(layerprocgen PROPERTIES EXPORT_NAME layerprocgen)
 target_compile_features(layerprocgen PUBLIC cxx_std_20)
