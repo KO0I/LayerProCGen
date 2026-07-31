@@ -13,6 +13,7 @@ include(CMakePackageConfigHelpers)
 add_library(layerprocgen STATIC
     src/core/executor.cpp
     src/save_state.cpp
+    src/save_state_lifecycle.cpp
     src/version.cpp)
 add_library(LayerProCGen::layerprocgen ALIAS layerprocgen)
 set_target_properties(layerprocgen PROPERTIES EXPORT_NAME layerprocgen)

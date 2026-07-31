@@ -13,7 +13,8 @@ add_executable(layerprocgen_tests
     core/main_thread_action_queue_test.cpp
     core/dependency_test.cpp
     core/lifetime_test.cpp
-    save_state/save_state_test.cpp)
+    save_state/save_state_test.cpp
+    save_state/lifecycle_test.cpp)
 target_link_libraries(layerprocgen_tests PRIVATE LayerProCGen::layerprocgen Catch2::Catch2WithMain)
 lpcg_enable_warnings(layerprocgen_tests)
 lpcg_enable_sanitizers(layerprocgen_tests)
