@@ -9,6 +9,7 @@ add_executable(layerprocgen_tests
     core/rolling_grid_test.cpp
     core/work_tracker_test.cpp
     core/object_pool_test.cpp
+    core/main_thread_action_queue_test.cpp
     save_state/save_state_test.cpp)
 target_link_libraries(layerprocgen_tests PRIVATE LayerProCGen::layerprocgen Catch2::Catch2WithMain)
 lpcg_enable_warnings(layerprocgen_tests)
