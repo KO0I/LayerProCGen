@@ -6,11 +6,13 @@ on:
       - "cpp/**"
       - ".github/workflows/cpp.yml"
       - "LICENSE"
+      - "Third Party Notices.md"
   pull_request:
     paths:
       - "cpp/**"
       - ".github/workflows/cpp.yml"
       - "LICENSE"
+      - "Third Party Notices.md"
 
 permissions:
   contents: read
@@ -44,6 +46,20 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Install and verify package
+        run: |
+          cmake --install build --prefix "$PWD/stage"
+          test -f "$PWD/stage/share/LayerProCGen/LICENSE"
+          test -f "$PWD/stage/share/LayerProCGen/Third Party Notices.md"
+          grep -F "RandomHash class" "$PWD/stage/share/LayerProCGen/Third Party Notices.md"
+          grep -F "Copyright (C) 2024 Rune Skovbo Johansen." "$PWD/stage/share/LayerProCGen/Third Party Notices.md"
+      - name: Build installed-package consumer
+        run: |
+          cmake -S cpp/tests/package_consumer -B build-consumer -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/stage"
+          cmake --build build-consumer --parallel
+          "$PWD/build-consumer/layerprocgen_package_consumer"
 
   sanitizers:
     name: ASan and UBSan

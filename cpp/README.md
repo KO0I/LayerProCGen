@@ -2,7 +2,7 @@
 
 This directory contains the C++20 port of the engine-independent LayerProCGen core. The port is in progress. The current library provides deterministic coordinate, fixed-point, bounds, rolling-grid, floating-origin, and work-tracking types.
 
-The library has no required third-party runtime dependencies. Tests use Catch2 3. The planned graphical sample will use raylib, but this repository does not implement that sample yet.
+The library has no required third-party runtime dependencies. Tests use Catch2 3. This repository does not currently provide or configure a graphical sample.
 
 ## Requirements
 
@@ -73,11 +73,9 @@ cmake -S cpp -B build-tests -G Ninja \
 | `LPCG_BUILD_TESTS` | `OFF` | Build the Catch2 test executable. |
 | `LPCG_FETCH_CATCH2` | `OFF` | Download Catch2 when tests cannot find it. |
 | `LPCG_ENABLE_SANITIZERS` | `OFF` | Enable AddressSanitizer and UndefinedBehaviorSanitizer on supported non-MSVC compilers. |
-| `LPCG_BUILD_RAYLIB_EXAMPLE` | `OFF` | Build a future raylib example. No example source exists yet. |
-| `LPCG_FETCH_RAYLIB` | `OFF` | Download raylib when an enabled example cannot find it. |
 
 Dependency downloads are always opt-in. A normal headless configure does not access the network.
 
 ## License
 
-The C++ port is available under the Mozilla Public License 2.0. See [`../LICENSE`](../LICENSE).
+The C++ port is available under the Mozilla Public License 2.0. See [`../LICENSE`](../LICENSE). Required third-party attributions, including the RandomHash attribution, are in [`../Third Party Notices.md`](../Third%20Party%20Notices.md). Both files are installed under `share/LayerProCGen`.

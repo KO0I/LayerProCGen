@@ -4,7 +4,7 @@
 
 **Disposition: deferred and planned.** Keep the Unity TerrainSample as the behavioral reference. Do not copy or replace it with a partial raylib sample until the engine-independent runtime can support the full layer lifecycle.
 
-This milestone adds no raylib or TerrainSample implementation. The CMake options reserve the integration point, but `LPCG_BUILD_RAYLIB_EXAMPLE` remains off by default.
+This milestone adds no raylib or TerrainSample implementation. No raylib sample build option is exposed until an example exists.
 
 ## Target
 
