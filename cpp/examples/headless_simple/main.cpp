@@ -52,46 +52,42 @@ int main() try {
     MainThreadActionQueue queue;
     PointsSpawningLayer spawning(points, scene, queue);
     constexpr runevision::common::GridBounds area{{-300, -300}, {0, 0}};
-    const std::vector<Point> negativeGolden{{-253, -152}, {-244, -68}, {-224, -151}, {-73, -269}};
-    const std::vector<Point> positiveGolden{{92, 167}, {130, 196}, {245, 277}, {247, 2}};
+    const std::vector<Point> negativeSourceDerived{{-253, -152}, {-244, -68}, {-224, -151}, {-73, -269}};
+    const std::vector<Point> positiveSourceDerived{{92, 167}, {130, 196}, {245, 277}, {247, 2}};
 
-    auto levelZero = spawning.request(area, 0);
+    auto near = spawning.request(area, 0);
     (void)queue.process(1000);
-    require(scene.positions() == negativeGolden, "negative-coordinate level-zero golden mismatch");
+    require(scene.positions() == negativeSourceDerived, "negative-coordinate source-derived vector mismatch");
     const auto baseChunks = spawning.activeChunkCount();
 
-    auto levelOne = spawning.request(area, 1);
-    (void)queue.process(1000);
-    const auto detailedObjects = scene.positions().size();
-    require(spawning.currentLevel({-1, -1}) == 1, "level-one chunk was not created");
-    require(detailedObjects > negativeGolden.size(), "level-one request did not expand lower-level coverage");
-
-    levelOne.release();
-    (void)queue.process(1000);
-    require(spawning.activeChunkCount() == baseChunks, "level-one chunks were not destroyed");
-    require(scene.positions() == negativeGolden, "downgrade did not restore the golden level-zero scene");
+    auto overlapping = spawning.request(area, 0);
+    require(queue.process(1000) == 0, "overlapping request duplicated scene creation");
+    near.release();
+    require(queue.process(1000) == 0, "retained overlap queued premature destruction");
+    require(spawning.activeChunkCount() == baseChunks, "overlapping request did not retain chunks");
+    require(scene.positions() == negativeSourceDerived, "overlapping request changed the retained scene");
 
     auto moved = spawning.request({{0, 0}, {300, 300}}, 0);
     (void)queue.process(1000);
-    levelZero.release();
+    overlapping.release();
     (void)queue.process(1000);
-    require(scene.positions() == positiveGolden, "moving the request retained out-of-range objects");
+    require(scene.positions() == positiveSourceDerived, "moving the request retained out-of-range objects");
 
     moved.release();
     (void)queue.process(1000);
     require(scene.positions().empty(), "released scene objects survived");
     require(points->activeChunkCount() == 0, "released dependency chunks survived");
 
-    auto pending = spawning.request(area, 1);
+    auto pending = spawning.request(area, 0);
     spawning.shutdown();
     pending.release();
     (void)queue.process(10000);
-    require(scene.positions().empty(), "shutdown allowed delayed creation");
+    require(scene.positions().empty(), "shutdown did not drain delayed creation and destruction");
     require(points->activeChunkCount() == 0, "shutdown retained dependency chunks");
     points->shutdown();
 
-    std::cout << "golden_level0_objects=" << negativeGolden.size() << '\n'
-              << "level1_objects=" << detailedObjects << '\n'
+    std::cout << "source_derived_negative_objects=" << negativeSourceDerived.size() << '\n'
+              << "retained_overlap_chunks=" << baseChunks << '\n'
               << "active_after_shutdown=" << spawning.activeChunkCount() << '\n'
               << "headless_simple=PASS\n";
     return 0;

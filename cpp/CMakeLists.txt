@@ -51,7 +51,7 @@ if(LPCG_BUILD_TESTS)
     endif()
     add_subdirectory(tests)
     if(LPCG_BUILD_HEADLESS_EXAMPLE)
-        add_test(NAME headless_simple_golden COMMAND layerprocgen_headless_simple)
+        add_test(NAME headless_simple_source_vectors COMMAND layerprocgen_headless_simple)
     endif()
 endif()
 

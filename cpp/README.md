@@ -72,8 +72,8 @@ cmake -S cpp -B build-tests -G Ninja \
 `Samples/SimpleSamples`: deterministic `PointsLayer` data (256-unit chunks,
 three `RandomHash(1234)` points per chunk) and the dependent 300-unit
 `PointsSpawningLayer`. Its in-memory `IScene` replacement exercises retained
-requests, negative chunk coordinates, level-zero/level-one creation and
-teardown, dependency release, delayed main-thread actions, and shutdown.
+requests, negative chunk coordinates, overlapping and moving one-level
+lifecycles, dependency release, delayed FIFO main-thread actions, and shutdown.
 
 ```sh
 cmake -S cpp -B build-headless -G Ninja \
@@ -83,18 +83,21 @@ cmake --build build-headless
 ./build-headless/layerprocgen_headless_simple
 ```
 
-The executable validates built-in golden positions and exits nonzero on a
-parity or lifecycle failure. When tests and the sample are both enabled, CTest
-also runs it as `headless_simple_golden`.
+The executable validates built-in source-derived position vectors and exits
+nonzero on a vector or lifecycle failure. The vectors were calculated from the
+C# source; they have not been confirmed by running the original C# sample
+because a .NET/Unity runtime was unavailable. When tests and the sample are
+both enabled, CTest also runs it as `headless_simple_source_vectors`.
 
 ### Ported versus deferred
 
 Ported from `PointsLayer.cs` and `PointsSpawningLayer.cs`:
 
 - original chunk sizes, seed, three-point generation, and half-open point query;
+- the spawning layer's single level;
 - dependency-first spawning and pooled chunk reuse;
-- queued scene creation/destruction, represented by renderer-neutral object IDs;
-- stale delayed creation cancellation without Unity object references.
+- regular-queue FIFO scene creation followed by destruction, represented by
+  renderer-neutral object IDs.
 
 Deferred intentionally:
 
@@ -104,7 +107,10 @@ Deferred intentionally:
 
 `IScene` and `MainThreadActionQueue` must outlive all queued actions. Call
 `shutdown()` on spawning layers while those services are alive, then process
-the queue to drain cancellation/destruction actions. Concrete sample layers
+the queue to drain accepted creation/destruction actions. `SpawnGroup` data is
+accessed only by the queue's serialized consumer; producers retain groups and
+enqueue destruction without reading or mutating consumer-owned object lists.
+Concrete sample layers
 also own the runtime shutdown guard, so normal stack destruction invokes chunk
 callbacks before their derived state is destroyed.
 

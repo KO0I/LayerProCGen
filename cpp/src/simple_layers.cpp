@@ -73,7 +73,6 @@ std::vector<common::Point> PointsLayer::pointsInBounds(common::GridBounds bounds
 
 struct PointsSpawningChunk::SpawnGroup {
     IScene* scene{};
-    bool active{true};
     std::vector<ObjectId> objects;
 };
 
@@ -91,9 +90,10 @@ void PointsSpawningChunk::create(int level, bool destroy) {
 
     if (destroy) {
         if (!group_) return;
-        group_->active = false;
         auto group = std::exchange(group_, {});
-        queue_->enqueueFastTrack([group = std::move(group)] {
+        // Creation and destruction deliberately share the regular FIFO queue,
+        // matching the source sample. Only the queue consumer touches objects.
+        queue_->enqueue([group = std::move(group)] {
             for (const auto id : group->objects) group->scene->destroyObject(id);
             group->objects.clear();
         });
@@ -104,11 +104,9 @@ void PointsSpawningChunk::create(int level, bool destroy) {
     group_->scene = scene_;
     const auto points = points_->pointsInBounds(chunkBounds(index(), spawningChunkSize));
     for (const auto point : points) {
-        std::weak_ptr<SpawnGroup> group = group_;
+        auto group = group_;
         queue_->enqueue([group = std::move(group), point] {
-            const auto retained = group.lock();
-            if (!retained || !retained->active) return;
-            retained->objects.push_back(retained->scene->createCube(point));
+            group->objects.push_back(group->scene->createCube(point));
         });
     }
 }
@@ -123,11 +121,10 @@ void PointsSpawningChunk::reset() noexcept {
 PointsSpawningLayer::PointsSpawningLayer(std::shared_ptr<PointsLayer> points,
                                          IScene& scene,
                                          MainThreadActionQueue& queue)
-    : ChunkBasedDataLayer(spawningChunkSize, 2), points_(std::move(points)),
+    : ChunkBasedDataLayer(spawningChunkSize, 1), points_(std::move(points)),
       scene_(scene), queue_(queue), shutdownGuard_(makeShutdownGuard()) {
     if (!points_) throw std::invalid_argument("points layer cannot be null");
     addDependency(0, points_, LayerDependency{{0, 0}, 0});
-    addDependency(1, points_, LayerDependency{{0, 0}, 0});
 }
 
 void PointsSpawningLayer::prepareChunk(PointsSpawningChunk& chunk) noexcept {
