@@ -14,6 +14,7 @@ add_executable(layerprocgen_tests
     core/dependency_test.cpp
     core/lifetime_test.cpp
     core/chunk_based_data_layer_test.cpp
+    integration/simple_layers_test.cpp
     save_state/save_state_test.cpp
     save_state/lifecycle_test.cpp)
 target_link_libraries(layerprocgen_tests PRIVATE LayerProCGen::layerprocgen Catch2::Catch2WithMain)

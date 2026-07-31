@@ -216,6 +216,11 @@ public:
         performShutdown();
     }
 
+protected:
+    // Called whenever a pooled chunk starts a new incarnation. Derived layers
+    // can bind per-layer services without requiring global sample singletons.
+    virtual void prepareChunk(ChunkT&) noexcept {}
+
 private:
     class OperationScope {
     public:
@@ -296,6 +301,7 @@ private:
         if (const auto found = records_.find(index); found != records_.end()) return *found->second;
         auto chunk = pool_.acquire();
         chunk->resetIncarnation(index);
+        prepareChunk(*chunk);
         auto record = std::make_unique<Record>(std::move(chunk), static_cast<std::size_t>(levelCount_));
         record->index = index;
         record->handle->chunk = record->chunk.get();

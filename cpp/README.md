@@ -1,8 +1,8 @@
 # LayerProCGen C++ library
 
-This directory contains the C++20 port of the engine-independent LayerProCGen core. The port is in progress. The current library provides deterministic coordinate, fixed-point, bounds, rolling-grid, floating-origin, and work-tracking types.
+This directory contains the C++20 port of the engine-independent LayerProCGen core. The current library provides deterministic coordinate, fixed-point, bounds, rolling-grid, floating-origin, work-tracking, retained chunk-request, save-state, and representative headless sample types.
 
-The library has no required third-party runtime dependencies. Tests use Catch2 3. This repository does not currently provide or configure a graphical sample.
+The library has no required third-party runtime dependencies. Tests use Catch2 3. The deterministic headless sample is optional and does not use raylib or any other rendering library.
 
 ## Requirements
 
@@ -66,11 +66,54 @@ cmake -S cpp -B build-tests -G Ninja \
   -DLPCG_FETCH_CATCH2=ON
 ```
 
+## Headless simple sample
+
+`layerprocgen_headless_simple` ports the smallest representative chain from
+`Samples/SimpleSamples`: deterministic `PointsLayer` data (256-unit chunks,
+three `RandomHash(1234)` points per chunk) and the dependent 300-unit
+`PointsSpawningLayer`. Its in-memory `IScene` replacement exercises retained
+requests, negative chunk coordinates, level-zero/level-one creation and
+teardown, dependency release, delayed main-thread actions, and shutdown.
+
+```sh
+cmake -S cpp -B build-headless -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLPCG_BUILD_HEADLESS_EXAMPLE=ON
+cmake --build build-headless
+./build-headless/layerprocgen_headless_simple
+```
+
+The executable validates built-in golden positions and exits nonzero on a
+parity or lifecycle failure. When tests and the sample are both enabled, CTest
+also runs it as `headless_simple_golden`.
+
+### Ported versus deferred
+
+Ported from `PointsLayer.cs` and `PointsSpawningLayer.cs`:
+
+- original chunk sizes, seed, three-point generation, and half-open point query;
+- dependency-first spawning and pooled chunk reuse;
+- queued scene creation/destruction, represented by renderer-neutral object IDs;
+- stale delayed creation cancellation without Unity object references.
+
+Deferred intentionally:
+
+- Unity `GameObject`, `Transform`, `DebugDrawer`, and per-frame event hooks;
+- `SimpleMove` and interactive camera/input behavior;
+- raylib rendering and the larger `TerrainSample` milestone.
+
+`IScene` and `MainThreadActionQueue` must outlive all queued actions. Call
+`shutdown()` on spawning layers while those services are alive, then process
+the queue to drain cancellation/destruction actions. Concrete sample layers
+also own the runtime shutdown guard, so normal stack destruction invokes chunk
+callbacks before their derived state is destroyed.
+
 ## CMake options
 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `LPCG_BUILD_TESTS` | `OFF` | Build the Catch2 test executable. |
+| `LPCG_BUILD_HEADLESS_EXAMPLE` | `OFF` | Build and install the deterministic no-raylib sample executable. |
 | `LPCG_FETCH_CATCH2` | `OFF` | Download Catch2 when tests cannot find it. |
 | `LPCG_ENABLE_SANITIZERS` | `OFF` | Enable AddressSanitizer and UndefinedBehaviorSanitizer on supported non-MSVC compilers. |
 
