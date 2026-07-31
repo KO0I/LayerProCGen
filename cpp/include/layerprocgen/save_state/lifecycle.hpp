@@ -7,16 +7,34 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace runevision::save_state {
+
+class StateObject;
 
 template <typename T>
 class StateValue {
 public:
     explicit StateValue(T default_value = {})
         : value_(default_value), default_(std::move(default_value)) {}
+
+    StateValue(const StateValue& other)
+        : value_(other.value_), default_(other.default_) {}
+    StateValue(StateValue&& other) noexcept(std::is_nothrow_move_constructible_v<T>)
+        : value_(std::move(other.value_)), default_(std::move(other.default_)) {}
+    StateValue& operator=(const StateValue& other) {
+        value_ = other.value_;
+        default_ = other.default_;
+        return *this;
+    }
+    StateValue& operator=(StateValue&& other) noexcept(std::is_nothrow_move_assignable_v<T>) {
+        value_ = std::move(other.value_);
+        default_ = std::move(other.default_);
+        return *this;
+    }
 
     StateValue& operator=(T value) {
         value_ = std::move(value);
@@ -29,8 +47,12 @@ public:
     void restore_default() { value_ = default_; }
 
 private:
+    friend class StateObject;
+    [[nodiscard]] std::weak_ptr<void> lifetime() const noexcept { return lifetime_; }
+
     T value_;
     T default_;
+    std::shared_ptr<void> lifetime_{std::make_shared<char>()};
 };
 
 struct StateBindings {
@@ -55,7 +77,7 @@ public:
         CallbackToken& operator=(CallbackToken&& other) noexcept;
 
         void reset() noexcept;
-        [[nodiscard]] explicit operator bool() const noexcept { return id_ != 0; }
+        [[nodiscard]] explicit operator bool() const noexcept;
 
     private:
         friend class LiveState;
@@ -80,20 +102,49 @@ public:
 
     void restore(std::int32_t key, const StateBindings& bindings) const;
     void store(std::int32_t key, const StateBindings& bindings);
+
+    template <typename T>
+    [[nodiscard]] T get_global(std::int32_t key) const {
+        StateValue<T> value;
+        restore(key, bindings_for(value));
+        return value.value();
+    }
+
+    template <typename T>
+    void set_global(std::int32_t key, T value) {
+        StateValue<T> state_value{std::move(value)};
+        store(key, bindings_for(state_value));
+    }
+
     void save_live();
     void reload(SaveState stored);
     void reset();
 
-    [[nodiscard]] const SaveState& stored() const noexcept { return stored_; }
+    [[nodiscard]] const SaveState& stored() const noexcept;
 
 private:
+    friend class StateObject;
+
+    template <typename T>
+    static StateBindings bindings_for(StateValue<T>& value) {
+        StateBindings bindings;
+        if constexpr (std::is_same_v<T, bool>) bindings.bools.push_back(&value);
+        else if constexpr (std::is_same_v<T, std::int32_t>) bindings.ints.push_back(&value);
+        else if constexpr (std::is_same_v<T, common::Point>) bindings.points.push_back(&value);
+        else if constexpr (std::is_same_v<T, common::Point3>) bindings.points3.push_back(&value);
+        else static_assert(!sizeof(T), "unsupported save-state global type");
+        return bindings;
+    }
+
     void notify_load();
 
-    SaveState stored_;
     std::shared_ptr<CallbackControl> callbacks_;
 };
 
 class StateObject {
+private:
+    struct Control;
+
 public:
     StateObject(LiveState& live, std::int32_t key, StateBindings bindings);
     ~StateObject() = default;
@@ -109,9 +160,7 @@ public:
     [[nodiscard]] bool registered() const noexcept { return static_cast<bool>(callbacks_); }
 
 private:
-    LiveState* live_;
-    std::int32_t key_;
-    StateBindings bindings_;
+    std::shared_ptr<Control> control_;
     LiveState::CallbackToken callbacks_;
 };
 
