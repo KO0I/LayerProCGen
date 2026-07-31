@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -22,66 +24,136 @@
 
 namespace runevision::layerprocgen {
 
+namespace detail {
+template<class ChunkT>
+struct ChunkHandleControl {
+    ChunkT* chunk{};
+    std::uint64_t incarnation{};
+};
+}
+
 template<class ChunkT>
 class ChunkHandle {
 public:
     ChunkHandle() = default;
     explicit operator bool() const noexcept { return get() != nullptr; }
     [[nodiscard]] ChunkT* get() const noexcept {
-        return chunk_ != nullptr && chunk_->isCurrent(incarnation_) ? chunk_ : nullptr;
+        const auto control = control_.lock();
+        return control && control->chunk && control->incarnation == incarnation_
+            ? control->chunk : nullptr;
     }
     [[nodiscard]] ChunkT& operator*() const { return *checked(); }
     [[nodiscard]] ChunkT* operator->() const { return checked(); }
     [[nodiscard]] std::uint64_t incarnation() const noexcept { return incarnation_; }
 
 private:
-    template<class>
-    friend class ChunkBasedDataLayer;
-    ChunkHandle(ChunkT* chunk, std::uint64_t incarnation) noexcept
-        : chunk_(chunk), incarnation_(incarnation) {}
+    template<class> friend class ChunkBasedDataLayer;
+    ChunkHandle(const std::shared_ptr<detail::ChunkHandleControl<ChunkT>>& control,
+                std::uint64_t incarnation) noexcept
+        : control_(control), incarnation_(incarnation) {}
     [[nodiscard]] ChunkT* checked() const {
         if (auto* chunk = get()) return chunk;
         throw std::logic_error("stale chunk handle");
     }
-
-    ChunkT* chunk_{};
+    std::weak_ptr<detail::ChunkHandleControl<ChunkT>> control_;
     std::uint64_t incarnation_{};
 };
 
-// A deterministic, synchronous chunk lifecycle. One required bounds request is
-// reconciled per update; no work is queued and no worker threads are involved.
+// Deterministic and synchronous. Every request is an independently releasable
+// retained acquisition; no executor or worker thread is involved.
 template<class ChunkT>
 class ChunkBasedDataLayer : public AbstractDataLayer {
     static_assert(std::is_base_of_v<LayerChunk, ChunkT>);
 
 public:
+    class ShutdownGuard {
+    public:
+        ShutdownGuard() = default;
+        ShutdownGuard(const ShutdownGuard&) = delete;
+        ShutdownGuard& operator=(const ShutdownGuard&) = delete;
+        ShutdownGuard(ShutdownGuard&& other) noexcept : owner_(std::exchange(other.owner_, nullptr)) {}
+        ShutdownGuard& operator=(ShutdownGuard&& other) noexcept {
+            if (this != &other) {
+                if (owner_) owner_->shutdown();
+                owner_ = std::exchange(other.owner_, nullptr);
+            }
+            return *this;
+        }
+        ~ShutdownGuard() { if (owner_) owner_->shutdown(); }
+    private:
+        friend class ChunkBasedDataLayer;
+        explicit ShutdownGuard(ChunkBasedDataLayer& owner) noexcept : owner_(&owner) {}
+        ChunkBasedDataLayer* owner_{};
+    };
+
     ChunkBasedDataLayer(common::Point chunkSize, int levelCount,
                         std::int32_t rollingGridWidth = 32,
                         std::int32_t rollingGridHeight = 0,
-                        std::size_t rollingGridMaxOverlap = 3)
+                        std::size_t rollingGridMaxOverlap = 3,
+                        std::size_t maxUsers = std::numeric_limits<std::size_t>::max())
         : chunkSize_(chunkSize), levelCount_(levelCount),
           chunks_(rollingGridWidth,
                   rollingGridHeight == 0 ? rollingGridWidth : rollingGridHeight,
                   rollingGridMaxOverlap),
-          dependencies_(checkedLevelCount(levelCount)) {
+          dependencies_(checkedLevelCount(levelCount)), maxUsers_(maxUsers),
+          requestControl_(std::make_shared<detail::LayerRequestControl>()) {
         if (chunkSize.x <= 0 || chunkSize.y <= 0)
             throw std::invalid_argument("chunk size must be positive");
+        if (maxUsers == 0) throw std::invalid_argument("maximum users must be positive");
+        requestControl_->release = [this](std::uint64_t id) { releaseRequest(id); };
     }
 
-    ~ChunkBasedDataLayer() override { shutdown(); }
+    // This fallback only invalidates controls and destroys storage. Concrete
+    // layers must call shutdown() while their derived members are alive, either
+    // explicitly or with a ShutdownGuard declared after those members.
+    ~ChunkBasedDataLayer() override { abandonWithoutCallbacks(); }
     ChunkBasedDataLayer(const ChunkBasedDataLayer&) = delete;
     ChunkBasedDataLayer& operator=(const ChunkBasedDataLayer&) = delete;
+
+    [[nodiscard]] ShutdownGuard makeShutdownGuard() noexcept { return ShutdownGuard(*this); }
 
     [[nodiscard]] common::Point worldToChunk(common::Point world) const noexcept {
         return {common::floor_div(world.x, chunkSize_.x),
                 common::floor_div(world.y, chunkSize_.y)};
     }
 
-    void setRequiredBounds(common::GridBounds bounds, int level) {
+    [[nodiscard]] LayerRequest request(const common::GridBounds& bounds, int level) override {
         validateLevel(level);
-        pendingRequest_ = Request{bounds, level};
+        if (shutdown_ || shuttingDown_) throw std::logic_error("layer is shut down");
+        const auto indices = indicesIn(bounds);
+        if (nextRequestId_ == std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error("layer request id overflow");
+        const auto id = nextRequestId_ + 1;
+        auto [entry, inserted] = requests_.try_emplace(id);
+        if (!inserted) throw std::logic_error("duplicate layer request id");
+        // Publish the ID reservation before recursive same-layer requests. A
+        // failed request may leave an harmless gap, but can never alias a token.
+        nextRequestId_ = id;
+        try {
+            entry->second.usages.reserve(indices.size());
+            for (const auto index : indices) {
+                // Record the rollback entry before mutating counts. If vector
+                // growth throws, no acquisition has happened yet.
+                entry->second.usages.push_back({index, level});
+                acquireUsage(index, level);
+            }
+            nextRequestId_ = id;
+            return {requestControl_, id};
+        } catch (...) {
+            auto usages = std::move(entry->second.usages);
+            requests_.erase(entry);
+            // The final entry denotes a failed acquire and was never counted.
+            if (!usages.empty()) usages.pop_back();
+            releaseUsages(usages);
+            throw;
+        }
     }
 
+    // Compatibility adapter for the original single pending-root API.
+    void setRequiredBounds(common::GridBounds bounds, int level) {
+        validateLevel(level);
+        pendingRequest_ = PendingRequest{bounds, level};
+    }
     void clearRequiredBounds() noexcept { pendingRequest_.reset(); }
 
     void addDependency(int ownLevel, const std::shared_ptr<AbstractDataLayer>& layer,
@@ -93,10 +165,12 @@ public:
 
     void updateBounds() override {
         if (shutdown_) return;
-        const auto desired = buildDesiredRequest();
-        reconcileUsers(desired);
-        requested_ = desired;
-        reconcileLevels();
+        if (pendingRequest_) {
+            auto replacement = request(pendingRequest_->bounds, pendingRequest_->level);
+            legacyRequest_ = std::move(replacement); // acquire new before releasing old
+        } else {
+            legacyRequest_.release();
+        }
     }
 
     [[nodiscard]] ChunkHandle<ChunkT> tryGetChunk(common::Point index,
@@ -104,20 +178,15 @@ public:
         validateLevel(minimumLevel);
         const auto record = chunks_.get(index);
         if (!record || (*record)->level < minimumLevel) return {};
-        auto* chunk = (*record)->chunk.get();
-        return {chunk, chunk->incarnation()};
+        return {(*record)->handle, (*record)->handle->incarnation};
     }
 
     [[nodiscard]] bool isReady(const common::GridBounds& worldBounds,
                                int level) const override {
         validateLevel(level);
-        const auto indices = worldBounds.divided(chunkSize_);
-        if (indices.empty()) return true;
-        for (std::int32_t x = indices.min.x; x < indices.max.x; ++x) {
-            for (std::int32_t y = indices.min.y; y < indices.max.y; ++y) {
-                const auto record = chunks_.get({x, y});
-                if (!record || (*record)->level < level) return false;
-            }
+        for (const auto index : indicesIn(worldBounds)) {
+            const auto record = chunks_.get(index);
+            if (!record || (*record)->level < level) return false;
         }
         return true;
     }
@@ -129,96 +198,142 @@ public:
 
     [[nodiscard]] std::size_t userCount(common::Point index, int level) const {
         validateLevel(level);
-        const auto record = chunks_.get(index);
-        return record ? (*record)->users[static_cast<std::size_t>(level)] : 0;
+        const auto found = records_.find(index);
+        return found == records_.end() ? 0
+            : found->second->users[static_cast<std::size_t>(level)];
     }
 
     [[nodiscard]] std::size_t activeChunkCount() const noexcept { return records_.size(); }
     [[nodiscard]] std::size_t pooledChunkCount() const { return pool_.inactiveCount(); }
 
     void shutdown() noexcept override {
-        if (shutdown_) return;
+        if (shutdown_ || shuttingDown_) return;
+        shuttingDown_ = true;
         pendingRequest_.reset();
-        requested_.clear();
-        for (auto& [index, record] : records_) {
-            (void)index;
-            for (int level = record->level; level >= 0; --level) {
-                try { record->chunk->create(level, true); } catch (...) {}
-            }
-            record->level = -1;
+        legacyRequest_.release();
+        while (!requests_.empty()) releaseRequest(requests_.begin()->first);
+        // Defensive cleanup if a user callback previously threw. Visibility is
+        // lowered before each destroy and providers remain retained until after it.
+        while (!records_.empty()) {
+            const auto index = records_.begin()->first;
+            auto& record = *records_.begin()->second;
+            for (auto& count : record.users) count = 0;
+            lowerToTarget(record, -1);
+            if (records_.contains(index)) recycle(index);
         }
-        while (!records_.empty()) recycle(records_.begin()->first);
+        requestControl_->active = false;
+        requestControl_->release = {};
+        shuttingDown_ = false;
         shutdown_ = true;
     }
 
 private:
-    struct Request {
-        common::GridBounds bounds;
-        int level;
-    };
     struct Dependency {
         std::weak_ptr<AbstractDataLayer> layer;
         LayerDependency specification;
     };
     struct Record {
         explicit Record(std::unique_ptr<ChunkT> value, std::size_t levels)
-            : chunk(std::move(value)), users(levels) {}
+            : chunk(std::move(value)), users(levels), providers(levels),
+              handle(std::make_shared<detail::ChunkHandleControl<ChunkT>>()) {}
         std::unique_ptr<ChunkT> chunk;
         std::vector<std::size_t> users;
+        std::vector<std::vector<LayerRequest>> providers;
+        std::shared_ptr<detail::ChunkHandleControl<ChunkT>> handle;
+        common::Point index{};
         int level{-1};
+        bool destroying{};
     };
-    using DesiredMap = std::map<common::Point, int>;
+    struct Usage { common::Point index; int level; };
+    struct RequestRecord { std::vector<Usage> usages; };
+    struct PendingRequest { common::GridBounds bounds; int level; };
 
     static std::size_t checkedLevelCount(int levelCount) {
         if (levelCount <= 0) throw std::invalid_argument("level count must be positive");
         return static_cast<std::size_t>(levelCount);
     }
-
     void validateLevel(int level) const {
-        if (level < 0 || level >= levelCount_) throw std::out_of_range("chunk level is out of range");
+        if (level < 0 || level >= levelCount_)
+            throw std::out_of_range("chunk level is out of range");
     }
 
-    [[nodiscard]] DesiredMap buildDesiredRequest() const {
-        DesiredMap desired;
-        if (!pendingRequest_) return desired;
-        const auto indices = pendingRequest_->bounds.divided(chunkSize_);
-        for (std::int32_t x = indices.min.x; x < indices.max.x; ++x)
-            for (std::int32_t y = indices.min.y; y < indices.max.y; ++y)
-                desired.emplace(common::Point{x, y}, pendingRequest_->level);
-        return desired;
+    [[nodiscard]] std::vector<common::Point> indicesIn(const common::GridBounds& bounds) const {
+        const auto divided = bounds.divided(chunkSize_);
+        std::vector<common::Point> result;
+        for (std::int32_t x = divided.min.x; x < divided.max.x; ++x)
+            for (std::int32_t y = divided.min.y; y < divided.max.y; ++y)
+                result.push_back({x, y});
+        return result;
     }
 
     Record& ensureRecord(common::Point index) {
-        if (const auto existing = records_.find(index); existing != records_.end()) return *existing->second;
+        if (const auto found = records_.find(index); found != records_.end()) return *found->second;
         auto chunk = pool_.acquire();
         chunk->resetIncarnation(index);
         auto record = std::make_unique<Record>(std::move(chunk), static_cast<std::size_t>(levelCount_));
+        record->index = index;
+        record->handle->chunk = record->chunk.get();
+        record->handle->incarnation = record->chunk->incarnation();
         auto* pointer = record.get();
         records_.emplace(index, std::move(record));
         try {
             chunks_.set(index, pointer);
         } catch (...) {
-            auto owned = std::move(records_.find(index)->second->chunk);
-            records_.erase(index);
-            owned->resetIncarnation(index);
-            pool_.release(std::move(owned));
+            invalidateAndPool(index);
             throw;
         }
         return *pointer;
     }
 
-    void reconcileUsers(const DesiredMap& desired) {
-        for (const auto& [index, level] : desired) (void)level, ensureRecord(index);
-        for (const auto& [index, oldLevel] : requested_) {
-            const auto next = desired.find(index);
-            if (next == desired.end() || next->second != oldLevel)
-                --records_.at(index)->users[static_cast<std::size_t>(oldLevel)];
+    [[nodiscard]] common::GridBounds chunkWorldBounds(common::Point index) const noexcept {
+        const common::Point min{common::Point::wrappedMultiply(index.x, chunkSize_.x),
+                                common::Point::wrappedMultiply(index.y, chunkSize_.y)};
+        return {min, min + chunkSize_};
+    }
+
+    void ensureLevel(Record& record, int requestedLevel) {
+        while (record.level < requestedLevel) {
+            const int next = record.level + 1;
+            std::vector<LayerRequest> retained;
+            try {
+                if (next > 0) {
+                    const auto ownBounds = chunkWorldBounds(record.index);
+                    retained.push_back(request({ownBounds.min - common::Point{1, 1},
+                                                ownBounds.max + common::Point{1, 1}}, next - 1));
+                }
+                for (const auto& dependency : dependencies_[static_cast<std::size_t>(next)]) {
+                    const auto provider = dependency.layer.lock();
+                    if (!provider) throw std::runtime_error("dependency layer expired");
+                    retained.push_back(provider->request(
+                        dependency.specification.requiredBounds(chunkWorldBounds(record.index)),
+                        dependency.specification.level()));
+                }
+                record.chunk->create(next, false);
+                // C# publishes both visibility and retained provider data only
+                // after Create returns successfully.
+                record.providers[static_cast<std::size_t>(next)] = std::move(retained);
+                record.level = next;
+            } catch (...) {
+                // Releasing the same-layer lower-level acquisition must not
+                // recursively recycle this record while this frame uses it.
+                record.destroying = true;
+                retained.clear();
+                record.destroying = false;
+                lowerToTarget(record, targetLevel(record));
+                throw;
+            }
         }
-        for (const auto& [index, newLevel] : desired) {
-            const auto old = requested_.find(index);
-            if (old == requested_.end() || old->second != newLevel)
-                ++records_.at(index)->users[static_cast<std::size_t>(newLevel)];
+    }
+
+    void acquireUsage(common::Point index, int level) {
+        Record& record = ensureRecord(index);
+        auto& count = record.users[static_cast<std::size_t>(level)];
+        if (count == maxUsers_) {
+            if (targetLevel(record) < 0 && record.level < 0) recycle(index);
+            throw std::overflow_error("chunk user count overflow");
         }
+        ensureLevel(record, level);
+        ++count;
     }
 
     [[nodiscard]] int targetLevel(const Record& record) const noexcept {
@@ -227,50 +342,80 @@ private:
         return -1;
     }
 
-    [[nodiscard]] common::GridBounds chunkWorldBounds(common::Point index) const noexcept {
-        const common::Point min{
-            common::Point::wrappedMultiply(index.x, chunkSize_.x),
-            common::Point::wrappedMultiply(index.y, chunkSize_.y)};
-        return {min, min + chunkSize_};
+    void releaseRequest(std::uint64_t id) noexcept {
+        const auto found = requests_.find(id);
+        if (found == requests_.end()) return;
+        auto usages = std::move(found->second.usages);
+        requests_.erase(found);
+        releaseUsages(usages);
     }
 
-    [[nodiscard]] bool dependenciesReady(common::Point index, int ownLevel) const {
-        const auto bounds = chunkWorldBounds(index);
-        for (const auto& dependency : dependencies_[static_cast<std::size_t>(ownLevel)]) {
-            const auto layer = dependency.layer.lock();
-            if (!layer || !layer->isReady(dependency.specification.requiredBounds(bounds),
-                                          dependency.specification.level())) return false;
-        }
-        return true;
+    void releaseUsages(std::vector<Usage>& usages) noexcept {
+        for (auto it = usages.rbegin(); it != usages.rend(); ++it) releaseUsage(*it);
+        usages.clear();
     }
 
-    void reconcileLevels() {
-        std::vector<common::Point> recycleIndices;
-        for (auto& [index, record] : records_) {
-            const int target = targetLevel(*record);
-            while (record->level > target) {
-                record->chunk->create(record->level, true);
-                --record->level;
-            }
-            while (record->level < target) {
-                const int next = record->level + 1;
-                if (!dependenciesReady(index, next)) break;
-                record->chunk->create(next, false);
-                record->level = next;
-            }
-            if (target < 0 && record->level < 0) recycleIndices.push_back(index);
+    void releaseUsage(const Usage& usage) noexcept {
+        const auto found = records_.find(usage.index);
+        if (found == records_.end()) return;
+        Record& record = *found->second;
+        auto& count = record.users[static_cast<std::size_t>(usage.level)];
+        if (count == 0) return; // guarded underflow; stale/double releases are harmless
+        --count;
+        if (record.destroying) return;
+        lowerToTarget(record, targetLevel(record));
+    }
+
+    void lowerToTarget(Record& record, int target) noexcept {
+        const auto index = record.index;
+        while (record.level > target) {
+            const int oldLevel = record.level;
+            auto retained = std::move(record.providers[static_cast<std::size_t>(oldLevel)]);
+            // Match C#: lower/remove public visibility before destroy callback.
+            record.level = oldLevel - 1;
+            if (oldLevel == 0) (void)chunks_.erase(index);
+            record.destroying = true;
+            try { record.chunk->create(oldLevel, true); } catch (...) {}
+            // Providers remain visible and counted throughout the callback.
+            retained.clear();
+            record.destroying = false;
+            target = std::min(target, targetLevel(record));
         }
-        for (const auto index : recycleIndices) recycle(index);
+        if (target < 0 && record.level < 0) recycle(index);
     }
 
     void recycle(common::Point index) noexcept {
         const auto found = records_.find(index);
         if (found == records_.end()) return;
         (void)chunks_.erase(index);
+        found->second->handle->chunk = nullptr;
         auto chunk = std::move(found->second->chunk);
         records_.erase(found);
         chunk->resetIncarnation(index);
         try { pool_.release(std::move(chunk)); } catch (...) {}
+    }
+
+    void invalidateAndPool(common::Point index) noexcept {
+        const auto found = records_.find(index);
+        if (found == records_.end()) return;
+        found->second->handle->chunk = nullptr;
+        auto chunk = std::move(found->second->chunk);
+        records_.erase(found);
+        chunk->resetIncarnation(index);
+        try { pool_.release(std::move(chunk)); } catch (...) {}
+    }
+
+    void abandonWithoutCallbacks() noexcept {
+        if (!requestControl_) return;
+        requestControl_->active = false;
+        requestControl_->release = {};
+        for (auto& [index, record] : records_) {
+            (void)index;
+            record->handle->chunk = nullptr;
+        }
+        requests_.clear();
+        records_.clear(); // provider-token destructors may safely release other layers
+        shutdown_ = true;
     }
 
     common::Point chunkSize_{};
@@ -279,8 +424,13 @@ private:
     ObjectPool<ChunkT> pool_;
     std::vector<std::vector<Dependency>> dependencies_;
     std::map<common::Point, std::unique_ptr<Record>> records_;
-    DesiredMap requested_;
-    std::optional<Request> pendingRequest_;
+    std::map<std::uint64_t, RequestRecord> requests_;
+    std::size_t maxUsers_{};
+    std::uint64_t nextRequestId_{};
+    std::shared_ptr<detail::LayerRequestControl> requestControl_;
+    std::optional<PendingRequest> pendingRequest_;
+    LayerRequest legacyRequest_;
+    bool shuttingDown_{};
     bool shutdown_{};
 };
 
