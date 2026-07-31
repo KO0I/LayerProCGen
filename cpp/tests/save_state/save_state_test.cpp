@@ -8,8 +8,16 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 using runevision::common::Point;
@@ -17,6 +25,30 @@ using runevision::common::Point3;
 using runevision::save_state::ErrorCode;
 using runevision::save_state::SaveState;
 using Bytes = std::vector<std::uint8_t>;
+
+std::uint64_t process_id() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<std::uint64_t>(getpid());
+#endif
+}
+
+std::filesystem::path legacy_temporary_path(const std::filesystem::path& path, std::uint64_t sequence) {
+    auto temporary = path;
+#ifdef _WIN32
+    temporary += L".tmp.";
+    temporary += std::to_wstring(process_id());
+    temporary += L".";
+    temporary += std::to_wstring(sequence);
+#else
+    temporary += ".tmp.";
+    temporary += std::to_string(process_id());
+    temporary += ".";
+    temporary += std::to_string(sequence);
+#endif
+    return temporary;
+}
 
 TEST_CASE("save state round-trips every supported keyed store") {
     SaveState original;
@@ -143,6 +175,78 @@ TEST_CASE("save state rejects duplicate keys and unreasonable counts") {
     std::fill(huge.begin() + 20, huge.begin() + 24, 0xff);
     CHECK_FALSE(SaveState::from_bytes(huge));
 }
+
+TEST_CASE("save state rejects an entry whose encoded size exceeds the file limit") {
+    SaveState state;
+    state.set_point3_values(1, SaveState::Point3Values(5'592'404));
+
+    const auto encoded = state.to_bytes();
+
+    REQUIRE_FALSE(encoded);
+    CHECK(encoded.error().code == ErrorCode::size_limit_exceeded);
+}
+
+TEST_CASE("save state does not consume precreated temporary-file collisions") {
+    const auto path = std::filesystem::temp_directory_path() / "layerprocgen-save-state-collision-test.bin";
+    std::vector<std::filesystem::path> collisions;
+    std::filesystem::remove(path);
+    for (std::uint64_t sequence = 0; sequence < 16; ++sequence) {
+        const auto collision = legacy_temporary_path(path, sequence);
+        collisions.push_back(collision);
+        std::filesystem::remove(collision);
+        std::ofstream output(collision, std::ios::binary);
+        REQUIRE(output);
+        output << "do not replace";
+    }
+
+    SaveState state;
+    state.set_int_values(1, {2});
+    REQUIRE(state.save_file(path));
+
+    for (const auto& collision : collisions) {
+        std::ifstream input(collision, std::ios::binary);
+        REQUIRE(input);
+        CHECK(std::string(std::istreambuf_iterator<char>(input), {}) == "do not replace");
+        std::filesystem::remove(collision);
+    }
+    std::filesystem::remove(path);
+}
+
+#ifndef _WIN32
+TEST_CASE("save state does not follow precreated temporary-file symlinks") {
+    const auto directory = std::filesystem::temp_directory_path();
+    const auto path = directory / "layerprocgen-save-state-symlink-test.bin";
+    const auto victim = directory / "layerprocgen-save-state-symlink-victim.bin";
+    std::vector<std::filesystem::path> symlinks;
+    std::filesystem::remove(path);
+    std::filesystem::remove(victim);
+    {
+        std::ofstream output(victim, std::ios::binary);
+        REQUIRE(output);
+        output << "do not overwrite";
+    }
+    for (std::uint64_t sequence = 0; sequence < 16; ++sequence) {
+        const auto symlink = legacy_temporary_path(path, sequence);
+        symlinks.push_back(symlink);
+        std::filesystem::remove(symlink);
+        std::filesystem::create_symlink(victim, symlink);
+    }
+
+    SaveState state;
+    state.set_bool_values(1, {true});
+    REQUIRE(state.save_file(path));
+
+    std::ifstream input(victim, std::ios::binary);
+    REQUIRE(input);
+    CHECK(std::string(std::istreambuf_iterator<char>(input), {}) == "do not overwrite");
+    for (const auto& symlink : symlinks) {
+        CHECK(std::filesystem::is_symlink(symlink));
+        std::filesystem::remove(symlink);
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(victim);
+}
+#endif
 
 TEST_CASE("save state writes and reads files through the Result API") {
     const auto path = std::filesystem::temp_directory_path() / "layerprocgen-save-state-test.bin";
