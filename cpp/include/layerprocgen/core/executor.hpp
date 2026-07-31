@@ -60,15 +60,12 @@ public:
     void shutdown(ExecutorShutdownPolicy policy) noexcept override;
 
 private:
-    void reportException(std::exception_ptr error) noexcept;
+    struct Control;
 
-    ExceptionSink exceptionSink_;
-    std::stop_source stopSource_;
-    std::mutex mutex_;
-    std::condition_variable idleCondition_;
-    std::mutex sinkMutex_;
-    std::size_t active_{};
-    bool accepting_{true};
+    static void reportException(const std::shared_ptr<Control>& control,
+                                std::exception_ptr error) noexcept;
+
+    std::shared_ptr<Control> control_;
 };
 
 /// Fixed-size FIFO executor. Worker-loop state is shared independently of this facade so the

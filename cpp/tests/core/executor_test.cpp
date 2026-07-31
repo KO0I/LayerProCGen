@@ -246,6 +246,14 @@ TEST_CASE("executor: cancelling queued task destroys captures outside the queue 
     executor.shutdown(ExecutorShutdownPolicy::cancelPending);
 }
 
+TEST_CASE("executor: unique inline executor may destroy itself from its callback") {
+    auto executor = std::make_unique<InlineExecutor>();
+    auto* rawExecutor = executor.get();
+
+    REQUIRE(rawExecutor->execute([&](std::stop_token) { executor.reset(); }));
+    REQUIRE_FALSE(executor);
+}
+
 TEST_CASE("executor: last owner may be released from its managed callback") {
     auto executor = std::make_shared<ManagedExecutor>(2);
     std::weak_ptr<ManagedExecutor> weakExecutor = executor;

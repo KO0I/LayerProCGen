@@ -6,12 +6,24 @@
 
 namespace runevision::layerprocgen {
 namespace {
-thread_local const InlineExecutor* currentInlineExecutor{};
+thread_local const void* currentInlineControl{};
 thread_local const void* currentManagedControl{};
 }
 
+struct InlineExecutor::Control {
+    explicit Control(ExceptionSink sink) : exceptionSink(std::move(sink)) {}
+
+    ExceptionSink exceptionSink;
+    std::stop_source stopSource;
+    std::mutex mutex;
+    std::condition_variable idleCondition;
+    std::mutex sinkMutex;
+    std::size_t active{};
+    bool accepting{true};
+};
+
 InlineExecutor::InlineExecutor(ExceptionSink exceptionSink)
-    : exceptionSink_(std::move(exceptionSink)) {}
+    : control_(std::make_shared<Control>(std::move(exceptionSink))) {}
 
 InlineExecutor::~InlineExecutor() { shutdown(ExecutorShutdownPolicy::drain); }
 
@@ -19,61 +31,65 @@ bool InlineExecutor::execute(Task task) {
     if (!task) {
         return false;
     }
+    auto control = control_;
     {
-        std::scoped_lock lock(mutex_);
-        if (!accepting_) {
+        std::scoped_lock lock(control->mutex);
+        if (!control->accepting) {
             return false;
         }
-        ++active_;
+        ++control->active;
     }
 
-    const auto* previousExecutor = currentInlineExecutor;
-    currentInlineExecutor = this;
+    const auto* previousControl = currentInlineControl;
+    currentInlineControl = control.get();
     try {
-        task(stopSource_.get_token());
+        task(control->stopSource.get_token());
     } catch (...) {
-        reportException(std::current_exception());
+        reportException(control, std::current_exception());
     }
-    currentInlineExecutor = previousExecutor;
+    currentInlineControl = previousControl;
 
     {
-        std::scoped_lock lock(mutex_);
-        --active_;
+        std::scoped_lock lock(control->mutex);
+        --control->active;
     }
-    idleCondition_.notify_all();
+    control->idleCondition.notify_all();
     return true;
 }
 
 void InlineExecutor::requestStop() noexcept {
+    auto control = control_;
     {
-        std::scoped_lock lock(mutex_);
-        accepting_ = false;
+        std::scoped_lock lock(control->mutex);
+        control->accepting = false;
     }
-    stopSource_.request_stop();
+    control->stopSource.request_stop();
 }
 
 void InlineExecutor::shutdown(ExecutorShutdownPolicy policy) noexcept {
+    auto control = control_;
     {
-        std::scoped_lock lock(mutex_);
-        accepting_ = false;
+        std::scoped_lock lock(control->mutex);
+        control->accepting = false;
     }
     if (policy == ExecutorShutdownPolicy::cancelPending) {
-        stopSource_.request_stop();
+        control->stopSource.request_stop();
     }
-    if (currentInlineExecutor == this) {
+    if (currentInlineControl == control.get()) {
         return;
     }
-    std::unique_lock lock(mutex_);
-    idleCondition_.wait(lock, [this] { return active_ == 0; });
+    std::unique_lock lock(control->mutex);
+    control->idleCondition.wait(lock, [&control] { return control->active == 0; });
 }
 
-void InlineExecutor::reportException(std::exception_ptr error) noexcept {
-    if (!exceptionSink_) {
+void InlineExecutor::reportException(const std::shared_ptr<Control>& control,
+                                     std::exception_ptr error) noexcept {
+    if (!control->exceptionSink) {
         return;
     }
     try {
-        std::scoped_lock lock(sinkMutex_);
-        exceptionSink_(std::move(error));
+        std::scoped_lock lock(control->sinkMutex);
+        control->exceptionSink(std::move(error));
     } catch (...) {
         // An exception reporter must never allow a callback failure to escape execute().
     }
