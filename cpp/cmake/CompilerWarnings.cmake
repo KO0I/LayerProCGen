@@ -1,0 +1,17 @@
+include(CheckCXXCompilerFlag)
+
+function(lpcg_enable_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+    endif()
+endfunction()
+
+function(lpcg_enable_sanitizers target)
+    if(NOT LPCG_ENABLE_SANITIZERS OR MSVC)
+        return()
+    endif()
+    target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+endfunction()
