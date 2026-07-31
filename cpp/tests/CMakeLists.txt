@@ -5,6 +5,7 @@ add_executable(layerprocgen_tests
     common/point_test.cpp
     common/bounds_test.cpp
     common/random_hash_test.cpp
+    common/floating_origin_test.cpp
     core/rolling_grid_test.cpp
     core/work_tracker_test.cpp)
 target_link_libraries(layerprocgen_tests PRIVATE LayerProCGen::layerprocgen Catch2::Catch2WithMain)
