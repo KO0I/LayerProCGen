@@ -11,6 +11,7 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 add_library(layerprocgen STATIC
+    src/core/executor.cpp
     src/save_state.cpp
     src/version.cpp)
 add_library(LayerProCGen::layerprocgen ALIAS layerprocgen)
