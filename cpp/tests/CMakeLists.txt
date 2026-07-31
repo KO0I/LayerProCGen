@@ -7,7 +7,8 @@ add_executable(layerprocgen_tests
     common/random_hash_test.cpp
     common/floating_origin_test.cpp
     core/rolling_grid_test.cpp
-    core/work_tracker_test.cpp)
+    core/work_tracker_test.cpp
+    core/object_pool_test.cpp)
 target_link_libraries(layerprocgen_tests PRIVATE LayerProCGen::layerprocgen Catch2::Catch2WithMain)
 lpcg_enable_warnings(layerprocgen_tests)
 lpcg_enable_sanitizers(layerprocgen_tests)
