@@ -36,13 +36,23 @@ public:
 
     [[nodiscard]] bool idle() const { return queueCount() == 0; }
 
+    /// Processes the next-frame snapshot, then up to actionBudget fast-track or regular actions.
+    ///
+    /// The portable deterministic budget is an action count, not a time duration. A recursive or
+    /// overlapping call returns zero while the active call continues processing without holding the
+    /// queue mutex during callbacks.
     std::size_t process(std::size_t actionBudget) {
         std::size_t processed{};
         std::size_t nextFrameCount{};
         {
             std::scoped_lock lock(mutex_);
+            if (processing_) {
+                return 0;
+            }
+            processing_ = true;
             nextFrameCount = nextFrame_.size();
         }
+        ProcessingGuard processingGuard(*this);
         while (nextFrameCount > 0) {
             Action action;
             {
@@ -75,7 +85,23 @@ public:
     }
 
 private:
+    class ProcessingGuard {
+    public:
+        explicit ProcessingGuard(MainThreadActionQueue& owner) : owner_(owner) {}
+        ProcessingGuard(const ProcessingGuard&) = delete;
+        ProcessingGuard& operator=(const ProcessingGuard&) = delete;
+
+        ~ProcessingGuard() {
+            std::scoped_lock lock(owner_.mutex_);
+            owner_.processing_ = false;
+        }
+
+    private:
+        MainThreadActionQueue& owner_;
+    };
+
     mutable std::mutex mutex_;
+    bool processing_{};
     std::queue<Action> regular_;
     std::queue<Action> fastTrack_;
     std::queue<Action> nextFrame_;

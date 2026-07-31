@@ -2,6 +2,7 @@
 #include <layerprocgen/core/main_thread_action_queue.hpp>
 
 #include <atomic>
+#include <future>
 #include <limits>
 #include <thread>
 #include <utility>
@@ -68,6 +69,52 @@ TEST_CASE("MainThreadActionQueue defers next-frame actions enqueued during proce
 
     REQUIRE(queue.process(0) == 1);
     REQUIRE(processed == std::vector{1, 2});
+    REQUIRE(queue.idle());
+}
+
+TEST_CASE("MainThreadActionQueue ignores recursive process calls") {
+    MainThreadActionQueue queue;
+    std::vector<int> processed;
+    std::size_t recursiveResult = std::numeric_limits<std::size_t>::max();
+
+    queue.enqueue([&] {
+        processed.push_back(1);
+        recursiveResult = queue.process(std::numeric_limits<std::size_t>::max());
+        processed.push_back(2);
+    });
+    queue.enqueue([&] { processed.push_back(3); });
+
+    REQUIRE(queue.process(std::numeric_limits<std::size_t>::max()) == 2);
+    REQUIRE(recursiveResult == 0);
+    REQUIRE(processed == std::vector{1, 2, 3});
+    REQUIRE(queue.idle());
+}
+
+TEST_CASE("MainThreadActionQueue permits only one concurrent consumer") {
+    MainThreadActionQueue queue;
+    std::promise<void> callbackEnteredPromise;
+    auto callbackEntered = callbackEnteredPromise.get_future();
+    std::promise<void> releaseCallbackPromise;
+    auto releaseCallback = releaseCallbackPromise.get_future().share();
+    std::size_t firstResult{};
+    std::atomic_size_t executed{};
+
+    queue.enqueue([&] {
+        callbackEnteredPromise.set_value();
+        releaseCallback.wait();
+        ++executed;
+    });
+    queue.enqueue([&] { ++executed; });
+
+    std::jthread firstConsumer([&] { firstResult = queue.process(2); });
+    callbackEntered.wait();
+    const auto overlappingResult = queue.process(2);
+    releaseCallbackPromise.set_value();
+    firstConsumer.join();
+
+    REQUIRE(overlappingResult == 0);
+    REQUIRE(firstResult == 2);
+    REQUIRE(executed.load() == 2);
     REQUIRE(queue.idle());
 }
 
