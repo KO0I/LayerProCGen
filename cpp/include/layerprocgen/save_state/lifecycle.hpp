@@ -136,7 +136,7 @@ private:
         return bindings;
     }
 
-    void notify_load();
+    static void notify_load(const std::shared_ptr<CallbackControl>& control);
 
     std::shared_ptr<CallbackControl> callbacks_;
 };

@@ -246,6 +246,28 @@ TEST_CASE("a callback can destroy a later state object without invoking its stal
     CHECK(value.value() == 99);
 }
 
+TEST_CASE("a reset load callback can destroy its own uniquely owned live state") {
+    auto live = std::make_unique<LiveState>();
+    auto token = live->register_callbacks({}, [&] { live.reset(); });
+    auto* raw = live.get();
+
+    raw->reset();
+
+    CHECK_FALSE(live);
+    CHECK_FALSE(token);
+}
+
+TEST_CASE("a reload load callback can destroy its own uniquely owned live state") {
+    auto live = std::make_unique<LiveState>();
+    auto token = live->register_callbacks({}, [&] { live.reset(); });
+    auto* raw = live.get();
+
+    raw->reload({});
+
+    CHECK_FALSE(live);
+    CHECK_FALSE(token);
+}
+
 TEST_CASE("state objects and live state are safe in either destruction order") {
     StateValue<std::int32_t> value{2};
     std::unique_ptr<StateObject> object;

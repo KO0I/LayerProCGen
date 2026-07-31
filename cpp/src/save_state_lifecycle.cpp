@@ -160,8 +160,8 @@ void LiveState::save_live() {
     }
 }
 
-void LiveState::notify_load() {
-    const auto snapshot = callbacks_->entries;
+void LiveState::notify_load(const std::shared_ptr<CallbackControl>& control) {
+    const auto snapshot = control->entries;
     for (const auto& entry : snapshot) {
         if (!entry->active || !entry->load) continue;
         auto callback = entry->load;
@@ -170,15 +170,17 @@ void LiveState::notify_load() {
 }
 
 void LiveState::reload(SaveState stored) {
-    callbacks_->stored = std::move(stored);
-    notify_load();
-    callbacks_->ready_to_save = true;
+    const auto control = callbacks_;
+    control->stored = std::move(stored);
+    notify_load(control);
+    control->ready_to_save = true;
 }
 
 void LiveState::reset() {
-    callbacks_->stored.clear();
-    notify_load();
-    callbacks_->ready_to_save = true;
+    const auto control = callbacks_;
+    control->stored.clear();
+    notify_load(control);
+    control->ready_to_save = true;
 }
 
 const SaveState& LiveState::stored() const noexcept { return callbacks_->stored; }
