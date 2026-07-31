@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -118,8 +117,10 @@ public:
     }
 
     [[nodiscard]] LayerRequest request(const common::GridBounds& bounds, int level) override {
+        OperationScope operation(*this);
         validateLevel(level);
-        if (shutdown_ || shuttingDown_) throw std::logic_error("layer is shut down");
+        if (shutdown_ || shuttingDown_ || shutdownRequested_)
+            throw std::logic_error("layer is shut down");
         const auto indices = indicesIn(bounds);
         if (nextRequestId_ == std::numeric_limits<std::uint64_t>::max())
             throw std::overflow_error("layer request id overflow");
@@ -208,6 +209,33 @@ public:
 
     void shutdown() noexcept override {
         if (shutdown_ || shuttingDown_) return;
+        if (operationDepth_ != 0) {
+            shutdownRequested_ = true;
+            return;
+        }
+        performShutdown();
+    }
+
+private:
+    class OperationScope {
+    public:
+        explicit OperationScope(ChunkBasedDataLayer& owner) noexcept : owner_(owner) {
+            ++owner_.operationDepth_;
+        }
+        OperationScope(const OperationScope&) = delete;
+        OperationScope& operator=(const OperationScope&) = delete;
+        ~OperationScope() {
+            --owner_.operationDepth_;
+            if (owner_.operationDepth_ == 0 && owner_.shutdownRequested_ &&
+                !owner_.shutdown_ && !owner_.shuttingDown_)
+                owner_.performShutdown();
+        }
+    private:
+        ChunkBasedDataLayer& owner_;
+    };
+
+    void performShutdown() noexcept {
+        shutdownRequested_ = false;
         shuttingDown_ = true;
         pendingRequest_.reset();
         legacyRequest_.release();
@@ -218,7 +246,7 @@ public:
             const auto index = records_.begin()->first;
             auto& record = *records_.begin()->second;
             for (auto& count : record.users) count = 0;
-            lowerToTarget(record, -1);
+            lowerToTarget(record);
             if (records_.contains(index)) recycle(index);
         }
         requestControl_->active = false;
@@ -226,8 +254,6 @@ public:
         shuttingDown_ = false;
         shutdown_ = true;
     }
-
-private:
     struct Dependency {
         std::weak_ptr<AbstractDataLayer> layer;
         LayerDependency specification;
@@ -242,7 +268,7 @@ private:
         std::shared_ptr<detail::ChunkHandleControl<ChunkT>> handle;
         common::Point index{};
         int level{-1};
-        bool destroying{};
+        std::size_t teardownDepth{};
     };
     struct Usage { common::Point index; int level; };
     struct RequestRecord { std::vector<Usage> usages; };
@@ -309,6 +335,9 @@ private:
                         dependency.specification.level()));
                 }
                 record.chunk->create(next, false);
+                // Level zero may have been hidden by an outer destroy callback
+                // before this reentrant acquisition recreated the same record.
+                if (next == 0) chunks_.set(record.index, &record);
                 // C# publishes both visibility and retained provider data only
                 // after Create returns successfully.
                 record.providers[static_cast<std::size_t>(next)] = std::move(retained);
@@ -316,10 +345,10 @@ private:
             } catch (...) {
                 // Releasing the same-layer lower-level acquisition must not
                 // recursively recycle this record while this frame uses it.
-                record.destroying = true;
+                ++record.teardownDepth;
                 retained.clear();
-                record.destroying = false;
-                lowerToTarget(record, targetLevel(record));
+                --record.teardownDepth;
+                lowerToTarget(record);
                 throw;
             }
         }
@@ -343,6 +372,7 @@ private:
     }
 
     void releaseRequest(std::uint64_t id) noexcept {
+        OperationScope operation(*this);
         const auto found = requests_.find(id);
         if (found == requests_.end()) return;
         auto usages = std::move(found->second.usages);
@@ -362,26 +392,27 @@ private:
         auto& count = record.users[static_cast<std::size_t>(usage.level)];
         if (count == 0) return; // guarded underflow; stale/double releases are harmless
         --count;
-        if (record.destroying) return;
-        lowerToTarget(record, targetLevel(record));
+        if (record.teardownDepth != 0) return;
+        lowerToTarget(record);
     }
 
-    void lowerToTarget(Record& record, int target) noexcept {
+    void lowerToTarget(Record& record) noexcept {
         const auto index = record.index;
-        while (record.level > target) {
+        while (record.level > targetLevel(record)) {
             const int oldLevel = record.level;
             auto retained = std::move(record.providers[static_cast<std::size_t>(oldLevel)]);
             // Match C#: lower/remove public visibility before destroy callback.
             record.level = oldLevel - 1;
             if (oldLevel == 0) (void)chunks_.erase(index);
-            record.destroying = true;
+            ++record.teardownDepth;
             try { record.chunk->create(oldLevel, true); } catch (...) {}
             // Providers remain visible and counted throughout the callback.
             retained.clear();
-            record.destroying = false;
-            target = std::min(target, targetLevel(record));
+            --record.teardownDepth;
+            // The loop recomputes the target after every callback/provider
+            // release, honoring reentrant ownership and level recreation.
         }
-        if (target < 0 && record.level < 0) recycle(index);
+        if (targetLevel(record) < 0 && record.level < 0) recycle(index);
     }
 
     void recycle(common::Point index) noexcept {
@@ -431,7 +462,9 @@ private:
     std::optional<PendingRequest> pendingRequest_;
     LayerRequest legacyRequest_;
     bool shuttingDown_{};
+    bool shutdownRequested_{};
     bool shutdown_{};
+    std::size_t operationDepth_{};
 };
 
 }

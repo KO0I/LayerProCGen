@@ -135,6 +135,53 @@ TEST_CASE("callbacks observe C sharp publish and teardown sequencing") {
     REQUIRE(provider->currentLevel({0, 0}) == -1);
 }
 
+TEST_CASE("destroy callback shutdown waits until active record frames unwind") {
+    ProbeChunk::callback = {};
+    ProbeLayer layer{{4, 4}, 1, 4, 4};
+    auto request = layer.request({{0, 0}, {4, 4}}, 0);
+    int destroys = 0;
+    ProbeChunk::callback = [&](ProbeChunk&, int, bool destroy) {
+        if (destroy) {
+            ++destroys;
+            layer.shutdown();
+        }
+    };
+
+    request.release();
+
+    REQUIRE(destroys == 1);
+    REQUIRE(layer.activeChunkCount() == 0);
+    REQUIRE_THROWS_AS(layer.request({{0, 0}, {4, 4}}, 0), std::logic_error);
+}
+
+TEST_CASE("destroy callback retained request owns recreated level and providers") {
+    ProbeChunk::callback = {};
+    auto provider = std::make_shared<ProbeLayer>(Point{4, 4}, 1, 4, 4);
+    ProbeLayer layer{{4, 4}, 1, 4, 4};
+    layer.addDependency(0, provider, LayerDependency{{0, 0}, 0});
+    auto outer = layer.request({{0, 0}, {4, 4}}, 0);
+    auto* const outerChunk = layer.tryGetChunk({0, 0}).get();
+    LayerRequest nested;
+    ProbeChunk::callback = [&](ProbeChunk& chunk, int, bool destroy) {
+        if (destroy && &chunk == outerChunk && !nested)
+            nested = layer.request({{0, 0}, {4, 4}}, 0);
+    };
+
+    outer.release();
+
+    REQUIRE(static_cast<bool>(nested));
+    REQUIRE(layer.activeChunkCount() == 1);
+    REQUIRE(layer.currentLevel({0, 0}) == 0);
+    REQUIRE(layer.userCount({0, 0}, 0) == 1);
+    REQUIRE(provider->currentLevel({0, 0}) == 0);
+    REQUIRE(provider->userCount({0, 0}, 0) == 1);
+
+    ProbeChunk::callback = {};
+    nested.release();
+    REQUIRE(layer.activeChunkCount() == 0);
+    REQUIRE(provider->activeChunkCount() == 0);
+}
+
 TEST_CASE("failed creation rolls back root and provider acquisitions") {
     ProbeChunk::callback = {};
     auto provider = std::make_shared<ProbeLayer>(Point{4, 4}, 1, 4, 4);
